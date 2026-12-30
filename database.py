@@ -7,7 +7,7 @@ Falls back to in-memory dict if DATABASE_URL is not set.
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -836,6 +836,70 @@ def find_active_session(assessment_type: str, email: str):
         return None
     session = get_session(row[0])
     return (row[0], session) if session else None
+
+
+def attempts_of(assessment_type: str, email: str) -> Dict[str, str]:
+    """{session_id: status} of this person's attempts that are open or suspended by the camera checks."""
+    email = (email or "").strip().lower()
+    if not email:
+        return {}
+
+    if not DATABASE_URL:
+        return {sid: s["status"] for sid, s in _memory_store.items()
+                if (s.get("assessment_type") or "plant_manager") == assessment_type
+                and s.get("status") in ("in_progress", "suspended")
+                and ((s.get("candidate") or {}).get("captured_email") or "").strip().lower() == email}
+
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT session_id, status FROM sessions
+                   WHERE assessment_type = %s AND status IN ('in_progress', 'suspended')
+                     AND lower(captured_email) = %s""",
+                (assessment_type, email),
+            )
+            return dict(cur.fetchall())
+    finally:
+        conn.close()
+
+
+def start_clock(session_id: str, minutes: int, setup_minutes: int = 10) -> Optional[str]:
+    """PQI with camera checks: the time starts when the test is shown, not while the camera is set up.
+
+    Moves the deadline to `minutes` from now, but never more than
+    `setup_minutes` past the original one, and not at all once an answer has
+    been saved. Returns the new deadline (ISO), or None if nothing changed.
+    """
+    wanted = _utcnow() + timedelta(minutes=minutes)
+
+    if not DATABASE_URL:
+        s = _memory_store.get(session_id)
+        if not s or s.get("status") != "in_progress" or s.get("last_saved_at") or not s.get("deadline_at"):
+            return None
+        created = datetime.fromisoformat(str(s["created_at"]).rstrip("Z"))
+        new = min(wanted, created + timedelta(minutes=minutes + setup_minutes))
+        if new <= datetime.fromisoformat(str(s["deadline_at"]).rstrip("Z")):
+            return None
+        s["deadline_at"] = _iso(new)
+        return s["deadline_at"]
+
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """UPDATE sessions
+                      SET deadline_at = LEAST(%s, created_at + %s * interval '1 minute')
+                    WHERE session_id = %s AND status = 'in_progress' AND last_saved_at IS NULL
+                      AND deadline_at < LEAST(%s, created_at + %s * interval '1 minute')
+                    RETURNING deadline_at""",
+                (wanted, minutes + setup_minutes, session_id, wanted, minutes + setup_minutes),
+            )
+            row = cur.fetchone()
+        conn.commit()
+        return _iso(row[0]) if row else None
+    finally:
+        conn.close()
 
 
 def save_answer(session_id: str, srt_id: str, text: str, meta: dict, saved_at) -> bool:

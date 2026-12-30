@@ -304,7 +304,7 @@
       <div>
         <h1>
           <span id="dashTitle">RDC – Situation Based Competency Assessment Engine (RDC-KYS)</span>
-          <span class="version-badge" title="Frontend build — confirms this browser has the latest admin.html loaded">v4.28</span>
+          <span class="version-badge" title="Frontend build — confirms this browser has the latest admin.html loaded">v4.29</span>
         </h1>
         <div class="sub">Admin Panel | Confidential – Head Office Use Only</div>
       </div>
@@ -326,6 +326,7 @@
   </div>
 
   <div class="toolbar">
+    <a class="btn btn-outline btn-sm" id="cameraLink" href="#" style="display:none;text-decoration:none;" title="What the camera checks noted, and the decision about suspended attempts">📷 Camera checks<span id="cameraCount"></span></a>
     <input type="text" id="searchInput" placeholder="🔍 Search by name or plant…" oninput="renderTable()"/>
     <button class="btn-refresh" onclick="loadSessions()">↻ Refresh</button>
     <button class="btn btn-outline btn-sm" onclick="openAccessCodeModal()" title="Generate a 10-digit access code HR can share with up to 10 candidates">+ New Assessment</button>
@@ -420,6 +421,12 @@
       <input type="text" id="ac-label" placeholder="e.g., Bangalore batch 1 / Nov-2026"
              style="width:100%;padding:8px 12px;border:1px solid #d0d9e6;border-radius:7px;font-size:13px;"/>
     </div>
+
+    <label id="ac-camera-row" style="display:none;gap:8px;align-items:flex-start;margin-top:14px;font-size:13px;cursor:pointer;">
+      <input type="checkbox" id="ac-camera" style="margin-top:2px;"/>
+      <span><strong>Camera checks (proctoring)</strong><br/>
+        <span style="font-size:11px;color:var(--grey-mid);">Everybody who uses this code is watched by their own camera, with the same rules as LMS and campus tests.</span></span>
+    </label>
 
     <div style="margin-top:14px;">
       <button class="btn btn-primary" id="ac-gen-btn" onclick="generateAccessCode()" style="width:100%;">
@@ -683,6 +690,28 @@ async function showDashboard() {
   setAssessment(activeAssessment);
   loadPqiMaster();
   loadSessions();
+  loadCamera();
+}
+
+// ─── Camera checks ───────────────────────────────────────────────────────────
+// Shown only where the proctoring service is connected.
+async function loadCamera() {
+  try {
+    const res = await fetch('/api/admin/camera/available', { headers: { 'X-Admin-Token': adminToken } });
+    if (!res.ok || !(await res.json()).available) return;
+    const link = document.getElementById('cameraLink');
+    link.href = (window.BASE_PATH || '') + '/admin/camera-checks';
+    link.style.display = '';
+    document.getElementById('ac-camera-row').style.display = 'flex';
+  } catch (_) { /* the console works without it */ }
+}
+
+const CAMERA_COLOURS = { red: '#cc0000', amber: '#e08e00', green: '#1a7a1a' };
+function cameraMark(s) {
+  if (!s.camera) return '';
+  const said = [s.camera.state, ...s.camera.reasons].join('. ');
+  return ` <a href="${window.BASE_PATH || ''}/admin/camera-checks#${encodeURIComponent(s.camera.id)}" title="${escHtml('Camera checks: ' + said)}"
+    style="text-decoration:none;font-size:12px;white-space:nowrap;">📷<span style="color:${CAMERA_COLOURS[s.camera.colour] || '#888'};">●</span></a>`;
 }
 
 // ─── Load Sessions ────────────────────────────────────────────────────────────
@@ -693,6 +722,8 @@ async function loadSessions() {
     });
     if (res.status === 401) { logout(); return; }
     allSessions = await res.json();
+    const waiting = allSessions.filter(s => s.status === 'suspended').length;
+    document.getElementById('cameraCount').textContent = waiting ? ` (${waiting} suspended)` : '';
     updateStats();
     renderTable();
   } catch (e) {
@@ -781,11 +812,13 @@ function renderTable() {
     // rescored: each press used to reset the clock and queue another run of
     // the same session. Once it has gone quiet, Rescore is offered again.
     const isRunning   = isProcessing && mins !== null && mins < 5;
-    const canRescore  = hasAnyAnsw && !isRunning;
+    // Stopped by the camera checks: HR decides on the Camera checks page, not here.
+    const isHeld      = rawStatus === 'suspended' || rawStatus === 'set_aside';
+    const canRescore  = hasAnyAnsw && !isRunning && !isHeld;
     // Reset wipes transcripts — only offer it when the candidate has
     // literally zero stored answers. Never show on rows that have any work
     // the candidate submitted.
-    const canReset    = !isDone && !hasAnyAnsw;
+    const canReset    = !isDone && !hasAnyAnsw && !isHeld;
     // Clear-lock flips a 'processing' lock to 'failed' so Rescore can re-enter.
     const canClearLock = isProcessing;
     const readyCls    = readinessClass(s.readiness);
@@ -799,6 +832,9 @@ function renderTable() {
     let badgeHtml;
     if (isDone) {
       badgeHtml = `<span class="badge-completed">✅ Completed</span>`;
+    } else if (isHeld) {
+      badgeHtml = `<span class="badge-failed" title="${escHtml(s.error || '')}">${rawStatus === 'suspended' ? '⛔ Suspended' : '↩ Retake allowed'}</span>`
+        + `<div style="font-size:11px;color:var(--grey-mid);margin-top:3px;max-width:190px;">${escHtml((s.error || '').replace(/^Suspended: /, ''))}</div>`;
     } else if (isFailed) {
       const errTip = s.error ? escHtml(s.error) : 'Pipeline failed — click Rescore to retry';
       // An AI-account problem (credit, usage limit, key) is named under the
@@ -828,7 +864,7 @@ function renderTable() {
     body.innerHTML += `
       <tr>
         <td>${i+1}</td>
-        <td><strong>${escHtml(s.candidate_name)}</strong>${s.candidate_type === 'external' ? '<span class="badge-external" title="External recruitment candidate — not on the employee master">External</span>' : ''}</td>
+        <td><strong>${escHtml(s.candidate_name)}</strong>${s.candidate_type === 'external' ? '<span class="badge-external" title="External recruitment candidate — not on the employee master">External</span>' : ''}${cameraMark(s)}</td>
         <td>${escHtml(s.plant_location)}</td>
         <td>${escHtml(s.assessment_date)}</td>
         <td title="${escHtml(absTime(s.created_at))}" style="font-size:12px;color:var(--grey-mid);">${escHtml(relTime(s.created_at))}</td>
@@ -1488,6 +1524,7 @@ function openAccessCodeModal() {
   document.getElementById('ac-new-code-wrap').style.display = 'none';
   document.getElementById('ac-gen-btn').disabled   = false;
   document.getElementById('ac-gen-btn').innerHTML  = '✨ Generate New 10-Digit Code';
+  document.getElementById('ac-camera').checked = false;
   // Default to the assessment the dashboard is showing.
   document.querySelectorAll('input[name="ac-type"]').forEach(r => { r.checked = r.value === activeAssessment; });
   document.getElementById('acModal').classList.add('show');
@@ -1511,7 +1548,8 @@ async function generateAccessCode() {
     const res = await fetch('/api/admin/generate-code', {
       method:  'POST',
       headers: { 'Content-Type': 'application/json', 'X-Admin-Token': adminToken },
-      body:    JSON.stringify({ label, max_uses: 10, assessment_type: type }),
+      body:    JSON.stringify({ label, max_uses: 10, assessment_type: type,
+                                camera_checks: document.getElementById('ac-camera').checked }),
     });
     if (!res.ok) { const e = await res.json(); throw new Error(e.detail); }
     const d = await res.json();
@@ -1520,7 +1558,8 @@ async function generateAccessCode() {
     document.getElementById('ac-new-meta').textContent =
       `${typeLabel(d.assessment_type)} · ` +
       `${d.max_uses - d.used_count} of ${d.max_uses} slots available` +
-      (d.label ? ` · ${d.label}` : '');
+      (d.label ? ` · ${d.label}` : '') +
+      (d.camera_checks ? ' · 📷 camera checks on' : '');
     // Common assessment URL — NEVER includes the code (anti-cheating requirement).
     const shareUrl = `${window.location.origin}${window.BASE_PATH || ''}/`;
     document.getElementById('ac-share-url').textContent = shareUrl;
@@ -1576,7 +1615,7 @@ async function loadAccessCodes() {
       listEl.innerHTML += `
         <div class="ac-list-row">
           <div class="ac-list-code">${escHtml(c.code)}<span class="type-badge ${reportStyle(c.assessment_type) === 'pqi' ? 'pqi' : 'pm'}">${escHtml(typeShort(c.assessment_type))}</span></div>
-          <div style="flex:1;font-size:11px;color:var(--grey-mid);">${label || ''}</div>
+          <div style="flex:1;font-size:11px;color:var(--grey-mid);">${c.camera_checks ? '📷 camera checks' : ''}${label || ''}</div>
           <span class="ac-list-usage ${badgeCls}">${used} / ${max}</span>
           <button class="ac-btn-small-del" onclick="deleteAccessCode('${c.code}')" title="Delete this code">🗑</button>
         </div>`;

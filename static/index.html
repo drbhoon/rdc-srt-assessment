@@ -140,6 +140,13 @@
   <div class="card" id="registrationCard">
     <div class="card-title">📋 Candidate Registration</div>
 
+    <div class="alert alert-info" id="cameraNote" style="display:none;">
+      <strong>This assessment is watched by your camera.</strong> Take it alone, in good light, on a phone or
+      computer with a camera, and allow the camera when asked. Keep your face in view and stay on the page:
+      moving away for more than 10 seconds, or a third time, or another person at the screen suspends the
+      assessment. Your time starts after the camera check.
+    </div>
+
     <div class="reg-tabs" role="tablist">
       <button type="button" class="reg-tab active" id="tabEmployee"
               role="tab" aria-selected="true" aria-controls="employeePanel">RDC Employee</button>
@@ -340,6 +347,7 @@
     btn.style.display  = 'none';
     metaEl.textContent = `✅ Code valid — ${d.remaining} of ${d.max_uses} slots available.`;
     metaEl.style.display = 'block';
+    document.getElementById('cameraNote').style.display = d.camera_checks ? 'block' : 'none';
 
     // Reveal the registration card. Employee code is the first field the
     // candidate fills — identity is looked up from code + e-mail, so there is
@@ -543,8 +551,9 @@
 
       // Cache-buster — prevents a browser serving a stale assessment.html.
       // Bumped to 4.19 when the time limit moved from 75 to 90 minutes
-      // (2026-09-26), so nobody sits the paper on the old page.
-      window.location.href = (window.BASE_PATH || '') + '/assessment?v=4.19';
+      // (2026-09-26), so nobody sits the paper on the old page; to 4.29 with
+      // the camera checks (2026-12-30).
+      window.location.href = (window.BASE_PATH || '') + '/assessment?v=4.29';
     } catch (err) {
       alert('Error starting session: ' + err.message);
       btn.disabled = false;

@@ -93,6 +93,17 @@
     .timeout-icon  { font-size: 52px; margin-bottom: 12px; }
     .timeout-title { font-size: 22px; font-weight: 700; color: var(--red); margin-bottom: 10px; }
     .timeout-msg   { font-size: 14px; color: var(--grey-mid); margin-bottom: 24px; line-height: 1.6; }
+
+    /* ── Camera checks: until the camera is on, and once the test is stopped, nothing of the paper shows ── */
+    #cameraHold { display: none; max-width: 560px; margin: 48px auto; padding: 0 20px; }
+    body.camera-hold #cameraHold { display: block; }
+    body.camera-hold .q-palette, body.camera-hold .progress-wrap, body.camera-hold #paper,
+    body.camera-hold .circle-timer-wrap, body.camera-hold #timerDisplay, body.camera-hold .timeout-modal { display: none; }
+    #cameraTitle { font-size: 20px; font-weight: 700; color: var(--blue); margin-bottom: 10px; }
+    #cameraHold.stopped #cameraTitle { color: var(--red); }
+    #cameraText { font-size: 15px; line-height: 1.6; }
+    /* The person's own small picture sits at the bottom right: keep the last buttons clear of it. */
+    body.camera-on #paper { padding-bottom: 140px; }
   </style>
 </head>
 <body>
@@ -110,6 +121,14 @@
   </div>
 </header>
 
+<div id="cameraHold" role="status">
+  <div class="card">
+    <div id="cameraTitle"></div>
+    <p id="cameraText"></p>
+    <button class="btn btn-primary" id="cameraRetry" style="display:none;margin-top:16px;" onclick="location.reload()">Try again</button>
+  </div>
+</div>
+
 <!-- Q-dot palette -->
 <div class="q-palette" id="qPalette"></div>
 
@@ -124,7 +143,7 @@
   </div>
 </div>
 
-<div class="container">
+<div class="container" id="paper">
   <div class="card" id="questionCard">
     <!-- Q number only – competency deliberately hidden from candidate -->
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
@@ -325,6 +344,7 @@ function queueServerSave(srtId, text, input) {
 }
 
 async function flushServerSaves() {
+  if (testStopped) return;
   for (const srtId of Object.keys(pendingSaves)) {
     const item = pendingSaves[srtId];
     try {
@@ -339,6 +359,7 @@ async function flushServerSaves() {
         if (pendingSaves[srtId] === item) delete pendingSaves[srtId];
         continue;
       }
+      if (res.status === 423) { cameraStopped(); return; }
       if (res.status === 409) {               // already submitted (e.g. from another tab)
         window.location.href = (window.BASE_PATH || '') + '/thank-you';
         return;
@@ -400,6 +421,120 @@ let totalTimerSeconds = 0;
 let assessmentEndTime = 0;   // Wall-clock Date.now() when time runs out
 const CIRC = 2 * Math.PI * 50;  // circumference for r=50
 
+// ─── Camera checks ───────────────────────────────────────────────────────────
+// Only for an access code HR ticked for it. The proctoring service's own script
+// asks for consent, takes the start selfie and watches; this page shows the
+// paper when it says so and locks it when the service stops the test. The server
+// asks the service itself before it takes any answers in for scoring.
+let camera      = null;    // the running script's controls
+let testStopped = false;   // stopped by the service, or opened in another tab
+
+const post = (url, body) => fetch(url, {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+});
+
+function cameraHold(title, text, { stopped = false, retry = false } = {}) {
+  document.body.classList.add('camera-hold');
+  document.getElementById('cameraHold').classList.toggle('stopped', stopped);
+  document.getElementById('cameraTitle').textContent = title;
+  document.getElementById('cameraText').textContent  = text;
+  document.getElementById('cameraRetry').style.display = retry ? '' : 'none';
+}
+
+/** Nothing on this page may be typed, saved or submitted any more; what was written is kept. */
+function lockPaper() {
+  if (testStopped) return;
+  try { if (assessmentEndTime) saveCurrentAnswer(); } catch (_) {}
+  testStopped = true;
+  if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+  timerExpired = true;                         // the tab-focus check must not submit either
+  clearTimeout(saveTimer);
+  destroyVoice();
+  document.getElementById('scoringOverlay').classList.remove('show');
+}
+
+async function cameraStopped(message) {
+  if (testStopped) return;
+  lockPaper();
+  cameraHold('Test suspended', message || 'You are violating Rules. Please contact HR to retake.', { stopped: true });
+  // Hand the answers over: HR may accept them. Then wait for what HR decides.
+  let handed = false;
+  for (;;) {
+    try {
+      if (!handed) {
+        handed = (await post('/api/camera/stopped', { session_id: sessionId, answers, answer_meta: answerMeta })).ok;
+      }
+      const now = await post('/api/camera/open', { session_id: sessionId }).then(r => r.ok ? r.json() : null);
+      if (handed && now && now.stopped !== 'suspended') {
+        if (now.stopped || (now.status && now.status !== 'in_progress')) {
+          cameraHold('Test over', now.stopped ? 'HR has allowed you to take the test again. Please ask HR for an access code.'
+                                              : 'HR has accepted the answers you gave. You may close this page.');
+          return;
+        }
+        location.reload();                     // HR lets them continue: the page opens again, camera first
+        return;
+      }
+    } catch (_) { /* no network: tried again */ }
+    await sleep(handed ? 15000 : 4000);
+  }
+}
+
+function loadProctor(base) {
+  return new Promise((resolve, reject) => {
+    const tag = document.createElement('script');
+    tag.src = base + '/static/proctor.js';
+    tag.onload  = () => window.RDCProctor ? resolve(window.RDCProctor) : reject(new Error('it did not load'));
+    tag.onerror = () => reject(new Error('it did not load'));
+    document.head.appendChild(tag);
+  });
+}
+
+/** Resolves true when the paper may be shown; false when this page shows something else instead. */
+async function cameraFirst() {
+  let watch = null;
+  try { watch = await post('/api/camera/open', { session_id: sessionId }).then(r => r.ok ? r.json() : null); } catch (_) {}
+  if (!watch || !watch.watched) return true;
+  if (watch.stopped === 'suspended') { cameraStopped(watch.message); return false; }
+  if (watch.stopped) {
+    cameraHold('Test over', 'HR has allowed you to take the test again. Please ask HR for an access code.');
+    return false;
+  }
+
+  cameraHold('This assessment uses your camera', 'Follow the steps on the screen to begin. If nothing appears, allow the camera for this site and load the page again.');
+  const failed = (text) => cameraHold('The camera check could not start',
+    `${text} This assessment cannot be taken without it. Check your network and try again.`, { retry: true });
+  // A full address: this page adds /srt in front of anything that starts with "/".
+  const base = new URL(watch.proctor_base, location.origin).href.replace(/\/$/, '');
+  let api;
+  try { api = await loadProctor(base); } catch (e) { failed(`Proctoring could not start: ${e.message}.`); return false; }
+
+  return new Promise((resolve) => {
+    camera = api.start({
+      base, sessionId: watch.proctor_session_id, token: watch.proctor_token,
+      onAllowed: async () => {
+        // The time counts from here, not from when the camera was being set up.
+        try {
+          const s = await post('/api/camera/started', { session_id: sessionId }).then(r => r.ok ? r.json() : {});
+          if (isPqi && s.remaining_seconds) {
+            sessionStorage.setItem('rdc_deadline_' + sessionId, String(Date.now() + s.remaining_seconds * 1000));
+          }
+        } catch (_) { /* the original deadline stands */ }
+        if (testStopped) return;
+        document.body.classList.remove('camera-hold');
+        document.body.classList.add('camera-on');
+        resolve(true);
+      },
+      onEnded: (message) => { cameraStopped(message); resolve(false); },
+      onError: (message) => { failed(message); resolve(false); },
+      onElsewhere: () => {
+        lockPaper();
+        cameraHold('This assessment is open in another tab', 'Go on in that tab, or load this page again to continue here.', { retry: true });
+        resolve(false);
+      },
+    });
+  });
+}
+
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 (async () => {
   try {
@@ -407,6 +542,9 @@ const CIRC = 2 * Math.PI * 50;  // circumference for r=50
     assessmentMinutes = cfg.assessment_minutes || 90;
   } catch (_) {}
   totalTimerSeconds = assessmentMinutes * 60;
+
+  // Before anything else, as a suspended attempt is not to be read as a submitted one.
+  if (!(await cameraFirst())) return;
 
   // PQI: the server holds the deadline and the saved answers; take both from it
   // so a reopened tab or another device continues the same attempt.
@@ -814,6 +952,7 @@ function clearVoice() {
 
 // ─── Submit Assessment — single POST + polling ────────────────────────────────
 async function submitAssessment() {
+  if (testStopped) return;
   if (timerInterval) clearInterval(timerInterval);
   saveCurrentAnswer();
   destroyVoice();
@@ -835,7 +974,9 @@ async function submitAssessment() {
         ? { session_id: sessionId, answers, answer_meta: answerMeta }
         : { session_id: sessionId, answers }),
     });
+    if (res.status === 423) { cameraStopped(); return; }
     if (!res.ok) throw new Error(await res.text());
+    if (camera) camera.finish();               // answers are in: the camera goes off
 
     const { total } = await res.json();
     progressText.textContent = 'Scoring in progress…';

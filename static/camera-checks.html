@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"/>
+  <title>Camera checks | RDC Assessment</title>
+  <link rel="stylesheet" href="/static/style.css?v=4.23"/>
+  <style>
+    .top { background: var(--blue); color: #fff; padding: 14px 24px; display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+    .top h1 { font-size: 18px; }
+    .top a { color: #fff; font-size: 13px; }
+    #counts { margin-left: auto; font-size: 13px; display: flex; gap: 16px; flex-wrap: wrap; }
+    .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; background: #999; flex-shrink: 0; }
+    .dot.red { background: var(--red); } .dot.amber { background: #e08e00; } .dot.green { background: var(--green); }
+    #counts .dot { border: 1px solid #fff; }
+    #note { max-width: 700px; margin: 40px auto; }
+    .review { display: grid; grid-template-columns: 330px 1fr; gap: 18px; padding: 18px 24px; height: calc(100vh - 58px); }
+    .review nav { background: #fff; border-radius: var(--radius); box-shadow: var(--shadow); display: flex; flex-direction: column; min-height: 0; }
+    .review nav input { margin: 12px; padding: 8px 10px; border: 1px solid #d0d9e6; border-radius: 7px; font-size: 13px; }
+    #people { overflow: auto; flex: 1; }
+    .row { display: flex; gap: 4px; align-items: baseline; width: 100%; text-align: left; border: 0; border-top: 1px solid #eef2f7;
+           background: none; padding: 10px 14px; cursor: pointer; font: inherit; font-size: 14px; }
+    .row:hover { background: #f5f8fc; } .row.active { background: var(--blue-light); }
+    .row small { display: block; color: var(--grey-mid); font-size: 12px; margin-top: 2px; }
+    #person { background: #fff; border-radius: var(--radius); box-shadow: var(--shadow); padding: 22px 24px; overflow: auto; min-height: 0; }
+    #person h2 { font-size: 20px; color: var(--blue); } #person h3 { font-size: 15px; color: var(--blue); margin: 20px 0 10px; }
+    .muted { color: var(--grey-mid); font-size: 13px; margin-top: 4px; }
+    #person ul.noted { margin: 12px 0 0 20px; line-height: 1.7; font-size: 14px; } #person ul.noted.red { color: var(--red); font-weight: 600; }
+    .decide { background: #fff8e1; border-left: 4px solid var(--gold); border-radius: 6px; padding: 14px 16px; margin-top: 16px; font-size: 14px; line-height: 1.6; }
+    .decide .btns { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+    .decide .said { color: var(--red); font-weight: 600; margin-top: 8px; }
+    .photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+    .photos button { border: 2px solid #dce4ef; border-radius: 8px; background: #fff; padding: 4px; cursor: pointer; font: inherit; font-size: 11px; text-align: left; color: var(--grey-mid); }
+    .photos button.alert { border-color: var(--red); color: var(--red); }
+    .photos img { width: 100%; height: 130px; object-fit: cover; border-radius: 5px; display: block; background: #eef2f7; margin-bottom: 4px; }
+    ol.when { list-style: none; font-size: 13px; line-height: 1.5; }
+    ol.when li { display: flex; gap: 14px; padding: 4px 0; } ol.when time { color: var(--grey-mid); min-width: 66px; font-variant-numeric: tabular-nums; }
+    ol.when li.alert span { color: var(--red); font-weight: 600; }
+    .big { position: fixed; inset: 0; background: rgba(15,23,42,.9); color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; z-index: 50; cursor: zoom-out; }
+    .big img { max-width: 94vw; max-height: 84vh; border-radius: 8px; }
+    @media (max-width: 860px) { .review { grid-template-columns: 1fr; height: auto; padding: 12px; } #people { max-height: 260px; } }
+  </style>
+</head>
+<body>
+  <header class="top">
+    <a id="back" href="#">← Admin console</a>
+    <h1>Camera checks</h1>
+    <div id="counts"></div>
+  </header>
+  <div class="card" id="note">Loading…</div>
+  <div class="review" id="review" style="display:none;">
+    <nav aria-label="Attempts">
+      <input type="search" id="search" placeholder="Search by name or location" aria-label="Search by name or location"/>
+      <div id="people"></div>
+    </nav>
+    <section id="person"></section>
+  </div>
+
+<script>
+// What the camera checks noted, for HR. Attempts on the left, those waiting for a
+// decision first; the chosen one's photos and timeline on the right. The photos
+// come from the proctoring service, which notes who looked at each.
+const el = (id) => document.getElementById(id);
+const token = localStorage.getItem('rdc_admin_token') || '';     // only where there is no HR sign-in
+const base = window.BASE_PATH || '';
+el('back').href = base + '/admin';
+
+const mk = (tag, text, cls) => {
+  const n = document.createElement(tag);
+  if (text !== undefined && text !== null) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+};
+const clock = (at) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const day = (at) => new Date(at).toLocaleString([], { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+let list = [];
+let chosen = decodeURIComponent(location.hash.slice(1));
+let drawn = '';                   // what the right side was last drawn from
+const pictures = new Map();       // photo id -> its address in this page
+
+async function ask(path, options = {}) {
+  const res = await fetch('/api/admin/camera/' + path, { ...options, cache: 'no-store', headers: { 'X-Admin-Token': token } });
+  if (res.status === 401) throw new Error('Please sign in on the admin console, then open this page again.');
+  if (!res.ok) {
+    const said = await res.json().catch(() => ({}));
+    throw new Error(typeof said.detail === 'string' ? said.detail : `The server answered ${res.status}.`);
+  }
+  if (!(res.headers.get('content-type') || '').match(/json|image/)) throw new Error('Your HR sign-in may have expired. Reload this page.');
+  return res;
+}
+
+const waits = (r) => r.attempt === 'suspended';
+const sorted = (rows) => rows.slice().sort((a, b) => (waits(b) - waits(a)) || new Date(b.created_at) - new Date(a.created_at));
+
+const DECIDED = { in_progress: 'let go on', processing: 'answers accepted, being scored', completed: 'answers accepted and scored',
+                  failed: 'answers accepted; scoring failed', set_aside: 'retake allowed', deleted: 'attempt deleted' };
+const stateOf = (r) => r.state !== 'Suspended' ? r.state
+  : waits(r) ? 'Suspended, waiting for you' : `Suspended; ${DECIDED[r.attempt] || r.attempt}`;
+
+function message(text) { el('note').textContent = text; el('note').style.display = ''; el('review').style.display = 'none'; }
+
+function drawList() {
+  const counts = el('counts');
+  counts.replaceChildren();
+  for (const [colour, label] of [['red', 'to look at'], ['amber', 'small notes'], ['green', 'nothing noted']]) {
+    const c = mk('span');
+    c.append(mk('i', '', 'dot ' + colour), `${list.filter((r) => r.colour === colour).length} ${label}`);
+    counts.append(c);
+  }
+  const q = el('search').value.trim().toLowerCase();
+  const host = el('people'), at = host.scrollTop;
+  host.replaceChildren();
+  for (const r of list.filter((x) => !q || `${x.name} ${x.location} ${x.email}`.toLowerCase().includes(q))) {
+    const row = mk('button', '', 'row' + (r.id === chosen ? ' active' : ''));
+    row.type = 'button';
+    const words = mk('span');
+    words.append(mk('b', r.name || 'No name'),
+      mk('small', waits(r) ? 'Suspended, waiting for you' : r.reasons.length ? r.reasons[0] + (r.reasons.length > 1 ? ` (+${r.reasons.length - 1} more)` : '') : r.state),
+      mk('small', `${r.test_name} · ${day(r.created_at)}`));
+    row.append(mk('i', '', 'dot ' + r.colour), words);
+    row.onclick = () => { chosen = r.id; history.replaceState(null, '', '#' + encodeURIComponent(r.id)); drawList(); drawPerson(); };
+    host.append(row);
+  }
+  if (!host.children.length) host.append(mk('p', 'Nobody by that name.', 'muted'));
+  host.scrollTop = at;
+}
+
+function enlarge(src, label) {
+  const veil = mk('div', '', 'big'), img = mk('img');
+  img.src = src; img.alt = label;
+  veil.append(img, mk('div', label));
+  const close = () => { veil.remove(); document.removeEventListener('keydown', key); };
+  const key = (e) => { if (e.key === 'Escape') close(); };
+  veil.onclick = close;
+  document.addEventListener('keydown', key);
+  document.body.append(veil);
+}
+
+function photo(p) {
+  const label = `${clock(p.at)} · ${p.label}`;
+  const b = mk('button', '', p.alert ? 'alert' : ''), img = mk('img');
+  b.type = 'button'; img.alt = label;
+  b.append(img, mk('span', label));
+  b.onclick = () => { if (img.src) enlarge(img.src, label); };
+  if (!pictures.has(p.id)) pictures.set(p.id, ask('photo/' + p.id).then((r) => r.blob()).then((x) => URL.createObjectURL(x)));
+  pictures.get(p.id).then((src) => { img.src = src; }, () => { pictures.delete(p.id); img.alt = 'The photo could not be loaded'; });
+  return b;
+}
+
+function decideBox(r) {
+  const box = mk('div', '', 'decide'), n = r.answers;
+  const kept = n ? `${n} answer${n === 1 ? ' is' : 's are'} kept, and not scored until you decide.` : 'No answer had been given.';
+  box.append(mk('div', r.can_continue
+    ? `Suspended with ${r.minutes_left} minute${r.minutes_left === 1 ? '' : 's'} left; their time keeps running. ${kept}`
+    : `Suspended. ${kept} They cannot go on with this test any more.`));
+  const btns = mk('div', '', 'btns'), said = mk('div', '', 'said');
+  const choice = (decision, label, cls, question) => {
+    const b = mk('button', label, 'btn btn-sm ' + cls);
+    b.type = 'button';
+    b.onclick = async () => {
+      if (!confirm(question)) return;
+      btns.querySelectorAll('button').forEach((x) => { x.disabled = true; });
+      try { await ask(`${encodeURIComponent(r.session_id)}/${decision}`, { method: 'POST' }); await refresh(); }
+      catch (e) { said.textContent = e.message; btns.querySelectorAll('button').forEach((x) => { x.disabled = false; }); }
+    };
+    btns.append(b);
+  };
+  if (r.can_continue) choice('continue', 'Let them continue', 'btn-primary', `Let ${r.name} go on with this test, with the time they have left?`);
+  if (r.answers) choice('accept', 'Accept the answers', 'btn-outline', `Accept what ${r.name} answered (${n} of 30) and score it now? Unanswered situations count as zero.`);
+  choice('retake', 'Allow a retake', 'btn-outline', `Allow ${r.name} to take the assessment again? These answers stay on record and are not scored. They need an access code to start again.`);
+  box.append(btns, said);
+  return box;
+}
+
+async function drawPerson() {
+  const host = el('person'), r = list.find((x) => x.id === chosen);
+  if (!r) { drawn = ''; host.replaceChildren(mk('p', 'Choose an attempt on the left.', 'muted')); return; }
+  let d = null, problem = '';
+  try { d = await (await ask('sitting/' + encodeURIComponent(r.id))).json(); } catch (e) { problem = e.message; }
+  if (chosen !== r.id) return;                              // another one was chosen meanwhile
+  const stamp = JSON.stringify([r, d, problem]);
+  if (stamp === drawn) return;                              // nothing new: do not move the page under the reader
+  drawn = stamp;
+
+  host.replaceChildren(mk('h2', r.name || 'No name'),
+    mk('p', [r.test_name, r.location, r.candidate_type === 'external' ? 'External candidate' : '', r.email, stateOf(r)].filter(Boolean).join(' · '), 'muted'));
+  const notes = d ? d.reasons : r.reasons;
+  if (notes.length) {
+    const ul = mk('ul', '', 'noted' + (r.colour === 'red' ? ' red' : ''));
+    notes.forEach((n) => ul.append(mk('li', n)));
+    host.append(ul);
+  } else host.append(mk('p', 'Nothing was noted.', 'muted'));
+  if (waits(r)) host.append(decideBox(r));
+  if (problem) host.append(mk('p', problem, 'muted'));
+  if (!d) return;
+
+  if (d.photos.length) {
+    host.append(mk('h3', 'Photos'), mk('p', `Compared with ${d.compared_with}.`, 'muted'));
+    const grid = mk('div', '', 'photos');
+    grid.style.marginTop = '10px';
+    d.photos.forEach((p) => grid.append(photo(p)));
+    host.append(grid);
+  }
+  host.append(mk('h3', 'What happened when'));
+  const ol = mk('ol', '', 'when');
+  const events = d.events.concat(d.consent ? [{ at: d.consent.at, text: `Agreed to the camera notice (${d.consent.notice})` }] : []);
+  events.sort((a, b) => new Date(a.at) - new Date(b.at)).forEach((e) => {
+    const li = mk('li', '', e.alert ? 'alert' : '');
+    li.append(mk('time', clock(e.at)), mk('span', e.text));
+    ol.append(li);
+  });
+  host.append(ol);
+}
+
+async function refresh() {
+  list = sorted(await (await ask('sittings')).json());
+  if (!list.length) return message('No assessment has been taken with camera checks yet. Tick "Camera checks" when you generate an access code.');
+  if (!list.some((r) => r.id === chosen)) chosen = list[0].id;
+  el('note').style.display = 'none';
+  el('review').style.display = '';
+  drawList();
+  await drawPerson();
+}
+
+el('search').oninput = drawList;
+(async function keep() {
+  try { await refresh(); } catch (e) { if (!list.length) message(e.message); }
+  setTimeout(keep, 15000);
+})();
+</script>
+</body>
+</html>

@@ -40,6 +40,7 @@ READINESS_FILLS = {
     "High Readiness": "8FBC8F", "Ready": "C6E0B4", "Developing": "FFE699", "Not Yet Ready": "F8CBAD",
 }
 STATUS_LABELS = {"in_progress": "Taking the test", "processing": "Being scored", "failed": "Scoring failed",
+                 "suspended": "Suspended by the camera checks", "set_aside": "Suspended; retake allowed",
                  "completed": "Completed (no report)"}
 
 

@@ -1,6 +1,7 @@
 import asyncio
 import os
 import random
+import time
 import uuid
 import logging
 from pathlib import Path
@@ -16,11 +17,12 @@ from fastapi.responses import Response, RedirectResponse
 from models import (
     CandidateInfo, ScoreRequest, FinalReportRequest, SubmitAllRequest,
     AccessCodeValidate, AccessCodeGenerate, ValidationBatchRequest,
-    IdentityLookup, SaveAnswerRequest,
+    IdentityLookup, SaveAnswerRequest, CameraSession, CameraStopped,
 )
 import assessment_types
 import pqi_service
 import pqi_scoring
+import proctoring
 import pm_results
 import pqi_results
 from ai_account import account_problem
@@ -41,6 +43,7 @@ from database import (
     list_access_codes, delete_access_code,
     auto_fail_stale_processing,
     find_active_session, list_evaluations, session_identities,
+    attempts_of, start_clock,
 )
 from datetime import datetime, timezone
 
@@ -203,6 +206,10 @@ async def thank_you():
 async def admin():
     return _page("admin.html")
 
+@app.get("/admin/camera-checks")
+async def admin_camera_checks():
+    return _page("camera-checks.html")
+
 @app.get("/admin/report")
 async def admin_report():
     return _page("report.html")
@@ -287,11 +294,20 @@ async def admin_list_sessions(background_tasks: BackgroundTasks,
     if not _admin_identity(x_admin_token, x_auth_email):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
+    # Before the sweep below, so that an attempt the camera checks stopped is
+    # recorded as suspended and never submitted for scoring by itself.
+    watched = await asyncio.to_thread(_sync_camera)
+
     # A PQI attempt left open well past its deadline is over. Submit the
     # answers it saved, so HR gets a result without chasing the candidate.
     # Plant Manager sessions have no server deadline and are never touched.
     try:
-        for sid in pqi_service.expired_session_ids():
+        expired = pqi_service.expired_session_ids()
+        held = await asyncio.to_thread(proctoring.stopped, expired)
+        for sid in expired:
+            if sid in held:
+                _suspend(sid, held[sid])
+                continue
             if _begin_processing(sid):
                 background_tasks.add_task(_pipeline_guarded, sid, "pqi-expired")
                 logger.info("PQI attempt %s passed its deadline; submitted with saved answers", sid)
@@ -316,7 +332,13 @@ async def admin_list_sessions(background_tasks: BackgroundTasks,
         # Watchdog must NEVER break the list endpoint — log and continue
         logger.warning("Watchdog sweep failed (non-fatal): %s", exc)
 
-    return list_sessions()
+    rows = list_sessions()
+    for row in rows:
+        seen = watched.get(row["session_id"])
+        if seen:
+            row["camera"] = {"id": seen["id"], "colour": proctoring.colour(seen), "state": proctoring.state_words(seen),
+                             "reasons": proctoring.reasons(seen)}
+    return rows
 
 
 # ─── API: Admin — Watchdog (manual trigger) ──────────────────────────────────
@@ -418,6 +440,7 @@ async def force_reset_endpoint(session_id: str, x_admin_token: str = Header(None
     session = _get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
+    _refuse_held(session)
     reset_session(session_id)
     _cache.pop(session_id, None)
     logger.info("Admin force-reset session %s", session_id)
@@ -448,6 +471,7 @@ async def rescore_session(
     session = _get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
+    _refuse_held(session)
 
     collected = session.get("collected_answers") or {}
     if not collected:
@@ -627,7 +651,7 @@ async def rescore_all_pqi(background_tasks: BackgroundTasks, include_current: bo
         if s.get("assessment_type") != PQI:
             continue
         sid, name = s["session_id"], s.get("candidate_name")
-        if s.get("status") in ("in_progress", "processing"):
+        if s.get("status") in ("in_progress", "processing", *HELD):
             skipped.append({"session_id": sid, "name": name, "reason": s.get("status")})
             continue
         if (s.get("collected_count") or 0) <= 0:
@@ -744,7 +768,7 @@ async def rescore_stuck_sessions(
         # Sateshwar) would be permanently stuck because the UI had no way to
         # kick off their rescore.
         has_any_answers = (s.get("collected_count", 0) > 0)
-        eligible     = (not is_done) and has_any_answers
+        eligible     = (not is_done) and has_any_answers and s.get("status") not in HELD
         if not eligible:
             continue
 
@@ -846,6 +870,9 @@ async def rescore_validation_batch(
             if name.lower() not in target_names:
                 continue
             matched_names.add(name.lower())
+        if s.get("status") in HELD:
+            skipped.append({"session_id": sid, "name": name, "reason": "suspended by the camera checks"})
+            continue
         if (s.get("collected_count", 0) or 0) <= 0:
             skipped.append({"session_id": sid, "name": name, "reason": "no stored answers"})
             continue
@@ -1053,18 +1080,35 @@ async def admin_generate_code(
             )
 
     code   = _fresh_access_code()
+    if payload.camera_checks:
+        # The service first: a code HR believes is watched, and is not, is
+        # worse than being asked to try again.
+        try:
+            await asyncio.to_thread(proctoring.mark_code, code, _admin_identity(x_admin_token, x_auth_email))
+        except proctoring.ProctorError as exc:
+            logger.warning("Access code with camera checks not generated: %s", exc)
+            raise HTTPException(
+                status_code=503,
+                detail="The camera checks could not be switched on for this code, so it was not generated. "
+                       "Please try again in a minute.",
+            )
+        _checked_codes.add(code)
     record = create_access_code(code, label=payload.label or "", max_uses=max_uses,
                                 assessment_type=code_type)
     logger.info("Admin generated new access code %s (max_uses=%d, label=%r, type=%s)",
                 code, max_uses, payload.label or "", code_type)
-    return record
+    return {**record, "camera_checks": True} if payload.camera_checks else record
 
 
 @app.get("/api/admin/access-codes")
 async def admin_list_codes(x_admin_token: str = Header(None), x_auth_email: str = Header(None)):
     if not _admin_identity(x_admin_token, x_auth_email):
         raise HTTPException(status_code=401, detail="Unauthorized")
-    return list_access_codes()
+    codes = list_access_codes()
+    if proctoring.configured():
+        checked = await asyncio.to_thread(_all_checked_codes)
+        codes = [{**c, "camera_checks": c["code"] in checked} for c in codes]
+    return codes
 
 
 @app.delete("/api/admin/access-code/{code}")
@@ -1103,7 +1147,7 @@ async def validate_code(payload: AccessCodeValidate):
         except pqi_service.PqiUnavailable:
             raise HTTPException(status_code=503,
                                 detail="This assessment is not available right now. Please contact HR.")
-    return {
+    answer = {
         "valid":      True,
         "max_uses":   record["max_uses"],
         "used_count": record["used_count"],
@@ -1111,6 +1155,10 @@ async def validate_code(payload: AccessCodeValidate):
         "assessment_type":  code_type,
         "assessment_label": assessment_types.LABELS[code_type],
     }
+    # Said before they register, so nobody finds out on a computer without a camera.
+    if proctoring.configured() and code in await asyncio.to_thread(_all_checked_codes):
+        answer["camera_checks"] = True
+    return answer
 
 
 # ─── API: Identity lookup ───────────────────────────────────────────────────
@@ -1321,6 +1369,320 @@ def _pqi_diagnosis(session: dict) -> dict:
     }
 
 
+# ─── Camera checks (proctoring.py) ──────────────────────────────────────────
+# The rules and the photos are the proctoring service's. What is SRT's own is
+# what a stop MEANS for an attempt:
+#
+#   "suspended"  stopped. The answers so far are kept and nothing is scored
+#                until HR decides. The person cannot start again by themselves.
+#   "set_aside"  HR allowed a retake: the answers stay on record, unscored, and
+#                the person may start again with an access code.
+#
+# HR may also let them continue (back to "in_progress", their own clock having
+# run on) or accept the answers (scored like any other submission).
+HELD = ("suspended", "set_aside")
+
+_checked_codes: set = set()        # last known; used when the service does not answer
+_watched: set = set()              # attempts opened with the service since this process started
+_unopened: Dict[str, tuple] = {}   # session_id -> (code, started at): started while the service did not answer
+_just_stopped: Dict[str, float] = {}   # session_id -> when; its page may still send its last answers
+
+
+def _all_checked_codes() -> set:
+    try:
+        fresh = proctoring.checked_codes()
+        _checked_codes.clear()
+        _checked_codes.update(fresh)
+    except proctoring.ProctorError as exc:
+        logger.warning("Could not ask which access codes have camera checks: %s", exc)
+    return set(_checked_codes)
+
+
+def _who(session_id: str, session: dict) -> dict:
+    """The attempt's person. get_session leaves out the employee code and the e-mail address."""
+    details = session.get("candidate") or {}
+    if "captured_email" in details:
+        return details
+    return {**details, **(session_identities([session_id]).get(session_id) or {})}
+
+
+def _test_name(session: dict) -> str:
+    return assessment_types.LABELS[session.get("assessment_type") or PLANT_MANAGER]
+
+
+def _open_sitting(session_id: str) -> dict:
+    session = _get(session_id)
+    given = proctoring.open_sitting(session_id, _who(session_id, session), _test_name(session))
+    _watched.add(session_id)
+    _unopened.pop(session_id, None)
+    return given
+
+
+def _watch(session_id: str, code: str) -> None:
+    """Open the attempt with the service if its access code has camera checks. Never stands in anybody's way."""
+    if not proctoring.configured():
+        return
+    try:
+        if code in proctoring.checked_codes():
+            _open_sitting(session_id)
+    except proctoring.ProctorError as exc:
+        # Tried again when the page opens; if that fails too, the service is
+        # told of the code at the end and lists the attempt as not watched.
+        _unopened[session_id] = (code, _now_utc().isoformat())
+        logger.warning("Camera checks of %s could not be opened: %s", session_id, exc)
+
+
+def _camera_finished(session_id: str, session: dict) -> None:
+    code, started_at = _unopened.pop(session_id, (None, None))
+    _watched.discard(session_id)
+    proctoring.finish(session_id, _who(session_id, session), _test_name(session), code, started_at)
+
+
+def _suspend(session_id: str, reason: str, answers: dict | None = None, answer_meta: dict | None = None) -> bool:
+    """Record a stop: keep the answers, score nothing. False if the attempt is past that."""
+    session = _get(session_id)
+    if not session:
+        return False
+    if session.get("status") == "suspended":
+        # Already recorded, perhaps by HR's list refreshing a moment before the
+        # page sent its answers. Those are taken once, and only just after.
+        late = _just_stopped.pop(session_id, None)
+        if not answers or (session.get("collected_answers") and (late is None or time.monotonic() - late > 120)):
+            return True
+    elif session.get("status") != "in_progress":
+        return False
+    fields: Dict[str, Any] = {"status": "suspended", "error": f"Suspended: {proctoring.reason_words(reason)}"}
+    if answers:
+        if session.get("assessment_type") == PQI:
+            fields["collected_answers"], fields["answer_meta"] = pqi_service.merge_submission(session, answers, answer_meta)
+        else:
+            known = {q["srt_id"] for q in session["questions"]}
+            fields["collected_answers"] = {k: v for k, v in answers.items() if k in known and str(v or "").strip()}
+    elif session.get("status") == "in_progress":
+        _just_stopped[session_id] = time.monotonic()
+    session.update(fields)
+    update_session(session_id, **fields)
+    logger.info("Attempt %s suspended by the camera checks (%s)", session_id, reason)
+    return True
+
+
+async def _refuse_if_stopped(session_id: str, session: dict, answers: dict | None = None,
+                             answer_meta: dict | None = None) -> None:
+    """Take nothing in for scoring once the test was stopped, whatever the page says."""
+    if session.get("status") == "in_progress":
+        reason = (await asyncio.to_thread(proctoring.stopped, [session_id])).get(session_id)
+        if reason:
+            _suspend(session_id, reason, answers, answer_meta)
+    if session.get("status") in HELD:
+        raise HTTPException(status_code=423, detail=proctoring.STOPPED_MESSAGE)
+
+
+async def _refuse_if_suspended(assessment_type: str, details: dict) -> None:
+    """Somebody who was stopped does not start again until HR has decided."""
+    if not proctoring.configured():
+        return
+    mine = attempts_of(assessment_type, details.get("captured_email"))
+    held = await asyncio.to_thread(proctoring.stopped, [sid for sid, status in mine.items() if status == "in_progress"])
+    for sid, reason in held.items():
+        _suspend(sid, reason)
+    if held or "suspended" in mine.values():
+        raise HTTPException(status_code=423, detail=proctoring.STOPPED_MESSAGE)
+
+
+def _refuse_held(session: dict) -> None:
+    if session.get("status") in HELD:
+        raise HTTPException(status_code=409, detail="The camera checks suspended this attempt. "
+                                                    "Decide about it on the Camera checks page.")
+
+
+def _sync_camera() -> Dict[str, dict]:
+    """Every sitting the service has, by session_id. Records the stops SRT has not heard of yet."""
+    if not proctoring.configured():
+        return {}
+    try:
+        rows = {r["test_id"]: r for r in proctoring.sittings()}
+    except proctoring.ProctorError as exc:
+        logger.warning("Could not read the camera checks: %s", exc)
+        return {}
+    for sid, row in rows.items():
+        if row["status"] == "ended" and (_get(sid) or {}).get("status") == "in_progress":
+            _suspend(sid, row["end_reason"])
+    return rows
+
+
+def _seconds_left(session: dict, sitting: dict) -> int:
+    """What is left of a suspended person's own time. The Plant Manager clock runs in the browser from the
+    moment the test is shown, which is when the service started watching."""
+    if session.get("assessment_type") == PQI:
+        return pqi_service.remaining_seconds(session)
+    if not sitting.get("started_at"):
+        return 0
+    began = datetime.fromisoformat(str(sitting["started_at"]).replace("Z", "+00:00"))
+    return max(0, int(ASSESSMENT_MINUTES * 60 - (_now_utc() - began).total_seconds()))
+
+
+# ─── API: Candidate — the camera around the test ─────────────────────────────
+@app.post("/api/camera/open")
+def camera_open(req: CameraSession):
+    """The test page asks this before it shows a question: is this attempt watched, and with what?"""
+    session = _get(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if session.get("status") in HELD:
+        return {"watched": True, "stopped": session["status"], "message": proctoring.STOPPED_MESSAGE}
+    if session.get("status") != "in_progress" or not proctoring.configured():
+        return {"watched": False, "status": session.get("status")}
+    try:
+        sitting = proctoring.find_sitting(req.session_id)
+        if not sitting:
+            code = (_unopened.get(req.session_id) or (None,))[0]
+            if not code or code not in proctoring.checked_codes():
+                return {"watched": False}
+        elif sitting["status"] == "ended":
+            _suspend(req.session_id, sitting["end_reason"])
+            return {"watched": True, "stopped": "suspended", "message": proctoring.STOPPED_MESSAGE}
+        return {"watched": True, **{f"proctor_{k}": v for k, v in _open_sitting(req.session_id).items()}}
+    except proctoring.ProctorError as exc:
+        logger.warning("Camera checks of %s are not available, the test goes on: %s", req.session_id, exc)
+        return {"watched": False}
+
+
+@app.post("/api/camera/started")
+def camera_started(req: CameraSession):
+    """The camera is on and the test is shown. PQI: its server-held time starts now, not during the setup."""
+    session = _get(req.session_id)
+    if not session or session.get("assessment_type") != PQI:
+        return {}
+    if req.session_id in _watched:
+        deadline = start_clock(req.session_id, ASSESSMENT_MINUTES)
+        if deadline:
+            session["deadline_at"] = deadline
+    return {"remaining_seconds": pqi_service.remaining_seconds(session)}
+
+
+@app.post("/api/camera/stopped")
+def camera_stopped(req: CameraStopped):
+    """The page was told that the test is stopped, and hands over the answers so far. The service is asked, not
+    the page believed."""
+    session = _get(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    reason = proctoring.stopped([req.session_id]).get(req.session_id)
+    if reason:
+        _suspend(req.session_id, reason, req.answers, req.answer_meta)
+    return {"status": session.get("status")}
+
+
+# ─── API: Admin — camera checks ──────────────────────────────────────────────
+def _camera_admin(x_admin_token: str | None, x_auth_email: str | None) -> str:
+    who = _admin_identity(x_admin_token, x_auth_email)
+    if not who:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return who
+
+
+def _camera_failed(exc: Exception) -> HTTPException:
+    status = getattr(exc, "status", 503)
+    return HTTPException(status_code=404 if status == 404 else 503,
+                         detail="Not found" if status == 404 else f"{exc} Please try again in a minute.")
+
+
+def _camera_row(sitting: dict, attempts: Dict[str, dict]) -> dict:
+    """One line of HR's list. `attempts`: SRT's own rows by session_id."""
+    sid = sitting["test_id"]
+    attempt = attempts.get(sid) or {}
+    status = attempt.get("status")
+    left = _seconds_left(_get(sid), sitting) if status == "suspended" else 0
+    return {
+        "id": sitting["id"], "session_id": sid, "name": attempt.get("candidate_name") or sitting.get("name") or "",
+        "email": sitting.get("email") or "", "location": attempt.get("plant_location") or "",
+        "candidate_type": attempt.get("candidate_type") or "", "test_name": sitting.get("test_name") or "",
+        "created_at": sitting["created_at"], "colour": proctoring.colour(sitting),
+        "state": proctoring.state_words(sitting), "reasons": proctoring.reasons(sitting),
+        "attempt": status or "deleted", "answers": attempt.get("collected_count") or 0,
+        "minutes_left": -(-left // 60),
+        "can_continue": status == "suspended" and sitting["status"] == "ended" and bool(sitting.get("started_at")) and left > 0,
+    }
+
+
+@app.get("/api/admin/camera/available")
+def camera_available(x_admin_token: str = Header(None), x_auth_email: str = Header(None)):
+    _camera_admin(x_admin_token, x_auth_email)
+    return {"available": proctoring.configured()}
+
+
+@app.get("/api/admin/camera/sittings")
+def camera_sittings(x_admin_token: str = Header(None), x_auth_email: str = Header(None)):
+    _camera_admin(x_admin_token, x_auth_email)
+    if not proctoring.configured():
+        raise HTTPException(status_code=503, detail="Camera checks are not set up on this server.")
+    rows = _sync_camera()
+    attempts = {s["session_id"]: s for s in list_sessions() if s["session_id"] in rows}
+    if not rows:
+        try:                       # an empty list and a service that is down must not look the same
+            proctoring.checked_codes()
+        except proctoring.ProctorError as exc:
+            raise _camera_failed(exc)
+    return [_camera_row(r, attempts) for r in rows.values()]
+
+
+@app.get("/api/admin/camera/sitting/{sitting_id}")
+def camera_sitting(sitting_id: str, x_admin_token: str = Header(None), x_auth_email: str = Header(None)):
+    _camera_admin(x_admin_token, x_auth_email)
+    try:
+        return proctoring.detail(proctoring.sitting(sitting_id))
+    except proctoring.ProctorError as exc:
+        raise _camera_failed(exc)
+
+
+@app.get("/api/admin/camera/photo/{frame_id}")
+def camera_photo(frame_id: int, x_admin_token: str = Header(None), x_auth_email: str = Header(None)):
+    who = _camera_admin(x_admin_token, x_auth_email)
+    try:
+        return Response(proctoring.photo(frame_id, who), media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+    except proctoring.ProctorError as exc:
+        raise _camera_failed(exc)
+
+
+@app.post("/api/admin/camera/{session_id}/{decision}")
+async def camera_decide(session_id: str, decision: str, background_tasks: BackgroundTasks,
+                        x_admin_token: str = Header(None), x_auth_email: str = Header(None)):
+    """HR has looked at a suspended attempt: 'continue', 'accept' its answers, or allow a 'retake'."""
+    who = _camera_admin(x_admin_token, x_auth_email)
+    session = _get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if session.get("status") != "suspended":
+        raise HTTPException(status_code=409, detail="This attempt is not suspended any more. Reload the page.")
+
+    if decision == "continue":
+        try:
+            sitting = await asyncio.to_thread(proctoring.find_sitting, session_id)
+            if not sitting or _seconds_left(session, sitting) <= 0:
+                raise HTTPException(status_code=409, detail="Their time is over. Accept the answers or allow a retake.")
+            await asyncio.to_thread(proctoring.release, sitting["id"], who)
+        except proctoring.ProctorError as exc:
+            if exc.status == 409:
+                raise HTTPException(status_code=409, detail="This test cannot go on. Accept the answers or allow a retake.")
+            raise _camera_failed(exc)
+        fields: Dict[str, Any] = {"status": "in_progress", "error": None}
+    elif decision == "accept":
+        if not any(str(v or "").strip() for v in (session.get("collected_answers") or {}).values()):
+            raise HTTPException(status_code=409, detail="No answers were given before the test was stopped. Allow a retake instead.")
+        fields = {"status": "processing", "progress": 0, "error": None, "processing_started_at": _now_utc()}
+        background_tasks.add_task(_pipeline_guarded, session_id, "camera-accepted")
+    elif decision == "retake":
+        fields = {"status": "set_aside", "error": f"{session.get('error') or 'Suspended'}. Retake allowed by {who}"}
+    else:
+        raise HTTPException(status_code=404, detail="Unknown decision")
+
+    _just_stopped.pop(session_id, None)
+    session.update({k: v for k, v in fields.items() if k != "processing_started_at"})
+    update_session(session_id, **fields)
+    logger.info("Camera checks: %s decided '%s' for attempt %s", who, decision, session_id)
+    return {"status": fields["status"]}
+
+
 # ─── API: Start Session ─────────────────────────────────────────────────────
 @app.post("/api/start-session")
 async def start_session(candidate: CandidateInfo, background_tasks: BackgroundTasks):
@@ -1399,7 +1761,13 @@ async def start_session(candidate: CandidateInfo, background_tasks: BackgroundTa
     # below exactly as before.
     code_record = get_access_code(code)
     if code_record and assessment_types.normalise(code_record.get("assessment_type")) == PQI:
-        return _start_pqi_session(code, candidate, kind, email, resolved, background_tasks)
+        await _refuse_if_suspended(PQI, _candidate_details(candidate, kind, email, resolved))
+        started = _start_pqi_session(code, candidate, kind, email, resolved, background_tasks)
+        if isinstance(started, dict):
+            await asyncio.to_thread(_watch, started["session_id"], code)
+        return started
+    if code_record:
+        await _refuse_if_suspended(PLANT_MANAGER, _candidate_details(candidate, kind, email, resolved))
 
     # Validate + atomically consume the access code
     consumed = consume_access_code(code)
@@ -1423,6 +1791,7 @@ async def start_session(candidate: CandidateInfo, background_tasks: BackgroundTa
     questions  = get_session_questions(questions_db, per_competency=3)
     session    = create_session(session_id, details, questions)
     _cache[session_id] = session
+    await asyncio.to_thread(_watch, session_id, code)
 
     safe_questions = [
         {
@@ -1908,6 +2277,7 @@ async def submit_all(req: SubmitAllRequest, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=404, detail="Session not found")
     if session.get("status") == "processing":
         return {"status": "already_processing"}
+    await _refuse_if_stopped(req.session_id, session, req.answers, req.answer_meta)
 
     answers = req.answers
     if session.get("assessment_type") == PQI:
@@ -1929,6 +2299,10 @@ async def submit_all(req: SubmitAllRequest, background_tasks: BackgroundTasks):
     # Submit simultaneously don't stampede the Anthropic rate limit and
     # kill each other's jobs. Excess submissions queue politely.
     background_tasks.add_task(_pipeline_guarded, req.session_id, "submit")
+    if proctoring.configured():
+        # Its own thread, not a background task: those run one after another,
+        # and the scoring above takes minutes.
+        asyncio.get_running_loop().run_in_executor(None, _camera_finished, req.session_id, session)
     logger.info(
         "Submitted session %s with %d answers (queued behind pipeline semaphore cap=%d)",
         req.session_id, len(req.answers), _PIPELINE_MAX_CONCURRENT,
@@ -1991,6 +2365,8 @@ async def save_answer_endpoint(req: SaveAnswerRequest):
     session = _get(req.session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
+    if req.session_id in _watched or session.get("status") in HELD:
+        await _refuse_if_stopped(req.session_id, session)
     try:
         pqi_service.save_answer(req.session_id, session, req.srt_id, req.text,
                                 {"input": req.input, "language": req.language})

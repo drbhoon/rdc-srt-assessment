@@ -42,6 +42,20 @@ class AccessCodeGenerate(BaseModel):
     # Which assessment the code starts. Blank means Plant Manager, so a caller
     # that predates PQI keeps generating Plant Manager codes.
     assessment_type: Optional[str] = None
+    # Everybody who starts with this code is watched by the proctoring service.
+    camera_checks: bool = False
+
+
+class CameraSession(BaseModel):
+    session_id: str
+
+
+class CameraStopped(BaseModel):
+    # The page's answers at the moment the test was stopped. Plant Manager
+    # answers live only in the browser until then.
+    session_id: str
+    answers: Dict[str, str] = {}
+    answer_meta: Optional[Dict[str, Any]] = None
 
 
 class SaveAnswerRequest(BaseModel):
