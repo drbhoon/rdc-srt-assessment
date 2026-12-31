@@ -196,8 +196,9 @@ async function drawPerson() {
   if (problem) host.append(mk('p', problem, 'muted'));
   if (!d) return;
 
+  if (d.photos.length || d.photo_note)
+    host.append(mk('h3', 'Photos'), mk('p', [d.photos.length ? `Compared with ${d.compared_with}.` : '', d.photo_note].filter(Boolean).join(' '), 'muted'));
   if (d.photos.length) {
-    host.append(mk('h3', 'Photos'), mk('p', `Compared with ${d.compared_with}.`, 'muted'));
     const grid = mk('div', '', 'photos');
     grid.style.marginTop = '10px';
     d.photos.forEach((p) => grid.append(photo(p)));

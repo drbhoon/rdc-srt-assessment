@@ -358,4 +358,8 @@ def test_words_for_hr():
         "events": [{"at": "t", "type": "ended", "detail": {"reason": "moved_away"}}, {"at": "t", "type": "would_end", "detail": {}},
                    {"at": "t", "type": "something_new", "detail": None}]})
     assert [(p["id"], p["alert"]) for p in d["photos"]] == [(1, True)]
+    assert d["photo_note"] == "Some photos have been deleted. What they showed is listed below."
+    note = lambda *kept: proctoring._photo_note({"photo_hours": 24, "frames": [{"has_image": k} for k in kept]})
+    assert note(True) == "Photos are deleted 24 hours after they are taken." and note() == ""
+    assert note(False) == "The photos have been deleted, 24 hours after they were taken. What they showed is listed below."
     assert [e["text"] for e in d["events"]] == ["Suspended: " + proctoring.REASONS["moved_away"], "something new"]

@@ -297,6 +297,15 @@ def _frame(f: dict, threshold: float) -> dict:
                      or f["trigger"] in ("phone_seen", "second_person")}
 
 
+def _photo_note(d: dict) -> str:
+    """The service deletes the pictures after some hours; what each one showed stays in the timeline."""
+    hours, kept = d.get("photo_hours"), [f.get("has_image") for f in d["frames"]]
+    if not kept or all(kept):
+        return f"Photos are deleted {hours} hours after they are taken." if hours and kept else ""
+    return ("Some photos have" if any(kept) else "The photos have") + " been deleted" + \
+        (f", {hours} hours after they were taken" if hours else "") + ". What they showed is listed below."
+
+
 def detail(d: dict) -> dict:
     """One sitting for HR's page: what was noted, the photos and what happened when."""
     s, consent = d["session"], d.get("consent")
@@ -308,6 +317,7 @@ def detail(d: dict) -> dict:
         "compared_with": "the photo on record in LMS" if source else "the selfie taken at the start",
         "consent": {"at": consent["accepted_at"], "notice": consent["notice_version"]} if consent else None,
         "photos": [_frame(f, s.get("threshold") or 0.363) for f in d["frames"] if f.get("has_image")],
+        "photo_note": _photo_note(d),
         "events": _timeline(d["events"]),
     }
 
